@@ -1,6 +1,8 @@
 import { type FireResult, explainFireError, fireTask } from "./claude.ts";
 import { fetchRecentMessages, formatHistory, postWebhook } from "./discord.ts";
 import { historySection } from "./history.ts";
+import { memorySection } from "./memory.ts";
+import { rulesSection } from "./rules.ts";
 import { buildTaskText } from "./task-text.ts";
 import { type Env, OWNER_NAME } from "./types.ts";
 import { trackRun } from "./watchdog.ts";
@@ -30,6 +32,7 @@ export async function dispatchAutomated(
   fetchImpl: typeof fetch = fetch,
 ): Promise<FireResult> {
   const trainingHistory = historySection(env, run.now, fetchImpl);
+  const memory = memorySection(env, run.now);
   let history = "";
   if (env.COACH_CHANNEL_ID) {
     try {
@@ -44,6 +47,8 @@ export async function dispatchAutomated(
     ownerName: OWNER_NAME,
     automated: run.kind,
     history,
+    rules: rulesSection(env),
+    memory: await memory,
     weather: await run.weather,
     trainingHistory: await trainingHistory,
     now: run.now,

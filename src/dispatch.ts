@@ -1,6 +1,8 @@
 import { type FireResult, explainFireError, fireTask } from "./claude.ts";
 import { editOriginal, fetchRecentMessages, formatHistory, postFollowup } from "./discord.ts";
 import { historySection } from "./history.ts";
+import { memorySection } from "./memory.ts";
+import { rulesSection } from "./rules.ts";
 import { buildTaskText } from "./task-text.ts";
 import type { Env, Interaction } from "./types.ts";
 import { sessionLine, trackRun } from "./watchdog.ts";
@@ -28,6 +30,7 @@ export async function dispatchToClaude(
   const { interaction } = req;
   const weather = rideWeatherSection(env, new Date(), fetchImpl);
   const trainingHistory = historySection(env, new Date(), fetchImpl);
+  const memory = memorySection(env, new Date());
   let history = "";
   let historyNote: string | undefined;
   if (interaction.channel_id) {
@@ -55,6 +58,8 @@ export async function dispatchToClaude(
     history,
     historyNote,
     proposal: req.proposal,
+    rules: rulesSection(env),
+    memory: await memory,
     weather: await weather,
     trainingHistory: await trainingHistory,
   });

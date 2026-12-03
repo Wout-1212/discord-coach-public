@@ -1,7 +1,7 @@
-import { isAnalysed, markAnalysed } from "./analysis.ts";
+import { isAnalysed, markChecked } from "./analysis.ts";
 import { dispatchAutomated, postFireFailure } from "./automated.ts";
 import { activityLabel } from "./feedback.ts";
-import { type IntervalsActivity, brusselsDate, listRecentActivities } from "./intervals.ts";
+import { type IntervalsActivity, brusselsDate, listEvents, listRecentActivities } from "./intervals.ts";
 import type { Env } from "./types.ts";
 import { rideWeatherSection } from "./weather.ts";
 
@@ -9,9 +9,9 @@ import { rideWeatherSection } from "./weather.ts";
  * The coach's scheduled tasks, posted in #coach instead of as claude.ai notifications.
  * At a task's time (Europe/Brussels) the cron starts the coach task with "Automated <kind>",
  * pointing at the task's instructions in cloud/routines/ (read from the repo, so a push
- * changes them). Each task starts at most once a day (KV). The activity check only starts
- * for activities that got no automatic analysis (analysis.ts); the weekly review stays pinned
- * until the next one.
+ * changes them). Each task starts at most once a day (KV). The morning brief only starts when
+ * a session is still planned today; the activity check only for activities that got no
+ * automatic analysis (analysis.ts); the weekly review stays pinned until the next one.
  */
 
 export interface ScheduledTask {
@@ -32,12 +32,10 @@ export interface Prepared {
   started?: () => Promise<void>;
 }
 
-// The morning brief runs at 10:00 so last night's Garmin data has synced, the weekend outlook
-// after the 19:00 weather check.
+// The morning brief runs at 10:00 so last night's Garmin data has synced.
 export const TASKS: ScheduledTask[] = [
-  { kind: "morning brief", file: "morning-brief.md", time: "10:00", emoji: "☀️" },
+  { kind: "morning brief", file: "morning-brief.md", time: "10:00", emoji: "☀️", prepare: sessionsToday },
   { kind: "activity check", file: "activity-check.md", time: "20:35", emoji: "📊", prepare: unanalysedActivities, mayStaySilent: true },
-  { kind: "weekend outlook", file: "weekend-outlook.md", time: "19:45", days: [4], emoji: "🗓️" },
   { kind: "weekly review", file: "weekly-review.md", time: "19:40", days: [0], emoji: "📈", pin: "weekly-review" },
 ];
 
@@ -62,6 +60,17 @@ export function dueTasks(now: Date, tasks: ScheduledTask[] = TASKS): ScheduledTa
   return tasks.filter((t) => t.time === time && (!t.days || t.days.includes(weekday)));
 }
 
+/** The morning brief's work: today's planned sessions not done yet. None (a rest day) = no brief. */
+export async function sessionsToday(env: Env, now: Date, fetchImpl: typeof fetch = fetch): Promise<Prepared | null> {
+  const today = brusselsDate.format(now);
+  const events = await listEvents(env, today, today, fetchImpl);
+  const open = events.filter((e) => e.category === "WORKOUT" && !e.paired_activity_id);
+  if (!open.length) return null;
+  return {
+    request: ["Sessions still planned today:", ...open.map((e) => `- ${e.name || e.type || "Workout"} (Intervals event ${e.id})`)].join("\n"),
+  };
+}
+
 /**
  * The activity check's work: activities from today and yesterday that weren't analysed yet
  * (no feedback pop-up, or an earlier check). Marked analysed once the check has started, so
@@ -78,7 +87,7 @@ export async function unanalysedActivities(env: Env, now: Date, fetchImpl: typeo
       ...open.map((a) => `- ${activityLabel(a)} (Intervals id ${a.id})`),
     ].join("\n"),
     started: async () => {
-      for (const a of open) await markAnalysed(env, a.id);
+      for (const a of open) await markChecked(env, a.id);
     },
   };
 }

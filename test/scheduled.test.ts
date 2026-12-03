@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { IntervalsActivity } from "../src/intervals.ts";
-import { TASKS, dueTasks, runScheduledTasks, unanalysedActivities } from "../src/scheduled.ts";
+import type { IntervalsActivity, IntervalsEvent } from "../src/intervals.ts";
+import { TASKS, dueTasks, runScheduledTasks, sessionsToday, unanalysedActivities } from "../src/scheduled.ts";
 import { makeEnv, makeFetch, makeKV } from "./helpers.ts";
 
 // Brussels is UTC+1 in November.
@@ -13,8 +13,7 @@ test("dueTasks: each task at its Brussels time and weekday, once per 5-minute ti
   assert.deepEqual(kinds(at("2026-11-05T09:04:59Z")), ["morning brief"]);
   assert.deepEqual(kinds(at("2026-11-05T09:05:00Z")), []);
   assert.deepEqual(kinds(at("2026-11-05T19:35:00Z")), ["activity check"]); // 20:35
-  assert.deepEqual(kinds(at("2026-11-05T18:45:00Z")), ["weekend outlook"]); // Thu 19:45
-  assert.deepEqual(kinds(at("2026-11-06T18:45:00Z")), [], "Friday: no outlook");
+  assert.deepEqual(kinds(at("2026-11-05T18:45:00Z")), [], "Thu 19:45: no weekend outlook any more");
   assert.deepEqual(kinds(at("2026-11-08T18:40:00Z")), ["weekly review"]); // Sun 19:40
   assert.deepEqual(kinds(at("2026-06-07T17:40:00Z")), ["weekly review"], "summer time");
 });
@@ -48,10 +47,24 @@ test("unanalysedActivities: today's and yesterday's activities without an analys
   assert.equal(await unanalysedActivities(env, now, makeFetch(() => Response.json([today, done])).fetchImpl), null);
 });
 
-function setup(opts: { activities?: IntervalsActivity[]; fire?: boolean } = {}) {
+const ride: IntervalsEvent = { id: 7, start_date_local: "2026-11-05T10:00:00", category: "WORKOUT", type: "VirtualRide", name: "Ride — Z2 90m (Z2)" };
+
+test("sessionsToday: today's planned sessions not done yet; a rest day starts no brief", async () => {
+  const now = at("2026-11-05T09:00:00Z");
+  const env = makeEnv("k");
+  const note: IntervalsEvent = { id: 8, start_date_local: "2026-11-05T00:00:00", category: "NOTE", name: "Home week" };
+  const done: IntervalsEvent = { ...ride, id: 9, name: "Strength A", paired_activity_id: "i1" };
+  const { fetchImpl, calls } = makeFetch(() => Response.json([note, done, ride]));
+  assert.equal((await sessionsToday(env, now, fetchImpl))?.request, "Sessions still planned today:\n- Ride — Z2 90m (Z2) (Intervals event 7)");
+  assert.match(calls[0]!.url, /events\?oldest=2026-11-05&newest=2026-11-05/);
+  assert.equal(await sessionsToday(env, now, makeFetch(() => Response.json([note, done])).fetchImpl), null);
+});
+
+function setup(opts: { activities?: IntervalsActivity[]; events?: IntervalsEvent[]; fire?: boolean } = {}) {
   const { kv, data } = makeKV();
   const env = { ...makeEnv("k"), STATE: kv, DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/x", COACH_CHANNEL_ID: "chan-1" };
   const { fetchImpl, calls } = makeFetch((call) => {
+    if (call.url.includes("/events?")) return Response.json(opts.events ?? []);
     if (call.url.includes("intervals.icu")) return Response.json(opts.activities ?? []);
     if (call.url.includes("open-meteo")) return new Response("down", { status: 503 });
     if (call.url.includes("/channels/chan-1/messages")) return Response.json([]);
@@ -115,8 +128,14 @@ test("runScheduledTasks: an activity check that can't start leaves its activitie
   assert.equal(data.has("analysed:2026-11-05T17:00:00"), false);
 });
 
+test("runScheduledTasks: no morning brief on a rest day", async () => {
+  const { env, fetchImpl, calls } = setup();
+  assert.equal(await runScheduledTasks(env, at("2026-11-05T09:00:00Z"), fetchImpl), 0);
+  assert.equal(calls.some((c) => c.url.includes("anthropic")), false);
+});
+
 test("runScheduledTasks: a run that can't start gets a System notice", async () => {
-  const { env, fetchImpl, calls } = setup({ fire: false });
+  const { env, fetchImpl, calls } = setup({ events: [ride], fire: false });
   assert.equal(await runScheduledTasks(env, at("2026-11-05T09:00:00Z"), fetchImpl), 0);
   const notice = JSON.parse(calls.find((c) => c.url.includes("webhooks"))!.body!);
   assert.equal(notice.username, "System");

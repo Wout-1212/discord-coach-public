@@ -18,11 +18,15 @@ export function buildAck(question: string): string {
   return `${quoted}\n${ACK_MARKER}`;
 }
 
-/** Recover the original question from an acknowledgement message (status lines below the marker are dropped). */
+/**
+ * Recover the original question from an acknowledgement message: the quoted lines at the top
+ * (the marker and status lines below them are dropped).
+ */
 export function questionFromAck(content: string): string {
   const lines = content.split("\n");
   const marker = lines.indexOf(ACK_MARKER);
-  return (marker === -1 ? lines : lines.slice(0, marker))
+  const end = marker !== -1 ? marker : lines.findIndex((line) => !line.startsWith(">"));
+  return (end === -1 ? lines : lines.slice(0, end))
     .map((line) => line.replace(/^> ?/, ""))
     .join("\n")
     .trim();
@@ -93,7 +97,8 @@ export function formatHistory(messages: DiscordMessage[], opts: HistoryOptions):
 
     if (msg.webhook_id) {
       speaker = msg.author?.username || "Coach";
-    } else if (msg.interaction_metadata && text.includes(ACK_MARKER)) {
+    } else if (msg.interaction_metadata && (text.includes(ACK_MARKER) || text.startsWith("> "))) {
+      // The ack, also once the watchdog tidied it to the quoted question alone.
       speaker = opts.ownerName;
       text = questionFromAck(text);
     } else if (msg.interaction_metadata || msg.author?.id === opts.applicationId) {
@@ -154,7 +159,7 @@ export async function postWebhook(
   env: Env,
   message: { content: string; username: string; components?: unknown[] },
   fetchImpl: typeof fetch = fetch,
-): Promise<void> {
+): Promise<{ id?: string }> {
   const url = env.DISCORD_WEBHOOK_URL?.trim();
   if (!url) throw new Error("DISCORD_WEBHOOK_URL is not set");
   const res = await fetchImpl(`${url}${url.includes("?") ? "&" : "?"}wait=true&with_components=true`, {
@@ -169,6 +174,30 @@ export async function postWebhook(
     signal: AbortSignal.timeout(5_000),
   });
   if (!res.ok) throw new Error(`Discord webhook HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  // wait=true: Discord answers with the posted message.
+  const posted = (await res.json().catch(() => ({}))) as { id?: unknown };
+  return typeof posted.id === "string" ? { id: posted.id } : {};
+}
+
+/** Edit a message the webhook posted earlier (e.g. an activity nudge). */
+export async function editWebhookMessage(
+  env: Env,
+  messageId: string,
+  content: string,
+  components: unknown[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const base = env.DISCORD_WEBHOOK_URL?.trim();
+  if (!base) throw new Error("DISCORD_WEBHOOK_URL is not set");
+  const [path = "", query] = base.split("?");
+  const url = `${path}/messages/${messageId}?${query ? `${query}&` : ""}with_components=true`;
+  const res = await fetchImpl(url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "User-Agent": USER_AGENT },
+    body: JSON.stringify({ content: truncate(content, 1900), components, allowed_mentions: { parse: [] } }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!res.ok) throw new Error(`Discord webhook edit HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
 }
 
 /** Post an extra message under the original /coach interaction (used for error notices). */

@@ -17,7 +17,7 @@ const ride = {
   icu_training_load: 63.6,
 };
 const run = { id: "i204743831", name: "Run/Walk", type: "Run", start_date_local: "2026-11-02T12:18:48" };
-const logged = { ...run, id: "i1", feel: 2 };
+const logged = { ...run, id: "i1", description: "Feedback: fine" };
 
 function setup(activities: unknown[] = [run, ride, logged], messages: Record<string, unknown[]> = {}) {
   const { kv, data } = makeKV();
@@ -36,10 +36,10 @@ test("an activity whose note is already in its messages isn't nudged", async () 
   assert.deepEqual(posts.map((p) => p.includes("Run/Walk")), [false]);
 });
 
-test("hasFeedback: feel, RPE or a Feedback: line in the description", () => {
+test("hasFeedback: a Feedback: line in the description; feel and RPE from the watch don't count", () => {
   assert.equal(hasFeedback(run), false);
-  assert.equal(hasFeedback({ ...run, icu_rpe: 5 }), true);
-  assert.equal(hasFeedback({ ...run, feel: 3 }), true);
+  assert.equal(hasFeedback({ ...run, icu_rpe: 5 }), false);
+  assert.equal(hasFeedback({ ...run, feel: 3 }), false);
   assert.equal(hasFeedback({ ...run, description: "Zwift\n\nFeedback: fine" }), true);
   assert.equal(hasFeedback({ ...run, description: "No feedback yet" }), false);
 });
@@ -73,8 +73,19 @@ test("nudges each activity without feedback once, oldest first, as Intervals", a
   assert.ok(first.components);
   assert.ok(data.has(`nudged:${ride.id}`));
   assert.ok(!data.has("nudged:i1"), "activity with feedback skipped");
+  const ridePost = JSON.parse(posts[1]!.body!).content as string;
+  assert.deepEqual(JSON.parse(data.get(`nudge-post:${ride.id}`)!), { id: "msg", content: ridePost }, "kept for /feedback");
 
   assert.equal(await nudgeNewActivities(env, DAYTIME, fetchImpl), 0, "not twice");
+});
+
+test("a run with feel and RPE from the watch is still nudged, showing them (19 Nov)", async () => {
+  // Garmin's "how did it feel" filled feel 4 and RPE 2 at sync, so the run used to get no post.
+  const watched = { ...run, feel: 4, icu_rpe: 2 };
+  const { env, fetchImpl, calls } = setup([watched]);
+  assert.equal(await nudgeNewActivities(env, DAYTIME, fetchImpl), 1);
+  const post = JSON.parse(calls.find((c) => c.url.startsWith(WEBHOOK))!.body!);
+  assert.match(post.content, /\n⌚ From your watch: feel Poor · RPE 2\nHow did it feel\?/);
 });
 
 test("no nudges at night, or without KV / webhook", async () => {

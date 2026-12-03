@@ -4,8 +4,8 @@ import { postWebhook } from "./discord.ts";
 import { type IntervalsEvent, addDays, brusselsDate, listEvents } from "./intervals.ts";
 import { formatDuration } from "./plan.ts";
 import { inHomeWeek } from "./plan-check.ts";
+import { proposalButtons } from "./proposal.ts";
 import type { Env } from "./types.ts";
-import { sessionLine } from "./watchdog.ts";
 
 /**
  * Outdoor ride weather. The Worker reads the Open-Meteo forecast (free, no key) for where
@@ -13,11 +13,17 @@ import { sessionLine } from "./watchdog.ts";
  *  - every coach run gets a 7-day "ride weather" block in its input (rideWeatherSection);
  *  - at 06:30 (before the Morning brief) and 19:00 the cron compares the rides planned for the next days with the
  *    forecast. When an outdoor ride no longer fits, or an indoor Z2 ride on an outdoor day
- *    has a good window, it starts the coach task to switch it right away (no ✅ needed).
+ *    has a good window, it starts the coach task to switch it right away (no ✅ needed); the
+ *    coach's 🌦️ report is the only post (a "Weather" notice only when the coach can't start).
  *    Each switch is asked once (remembered in KV); runs are always outdoor and aren't checked.
  *
  * Outdoor days: OUTDOOR_DAYS (Fri–Sun), plus days covered by a calendar note with
  * "Home week" in its name. Interval rides always stay indoor.
+ *
+ * Winter (WINTER_MONTHS, Nov–Feb): rides stay indoors. An indoor ride never switches out by
+ * itself; on a really good day (the stricter winter rule) the Worker posts a suggestion with
+ * ✅ Confirm instead, once per ride. An outdoor ride Wout asked for still goes inside when the
+ * forecast turns bad.
  */
 
 const OPEN_METEO = "https://api.open-meteo.com/v1/forecast";
@@ -70,6 +76,38 @@ export function outdoorRule(env: Env): OutdoorRule {
     maxWindKmh: num(env.OUTDOOR_MAX_WIND_KMH, 30),
     minHours: num(env.OUTDOOR_MIN_HOURS, 3),
   };
+}
+
+/** A really good winter day: the outdoor rule with a warmer feels-like and less wind. */
+export function winterRule(env: Env): OutdoorRule {
+  return {
+    ...outdoorRule(env),
+    minFeelsC: num(env.WINTER_GOOD_FEELS_C, 8),
+    maxWindKmh: num(env.WINTER_GOOD_WIND_KMH, 20),
+  };
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** WINTER_MONTHS as month numbers 1–12; default Nov–Feb, "none" = no winter. */
+export function winterMonths(env: Env): number[] {
+  const value = env.WINTER_MONTHS?.trim();
+  if (value === undefined || value === "") return [11, 12, 1, 2];
+  return value
+    .split(",")
+    .map((m) => Number(m.trim()))
+    .filter((m) => Number.isInteger(m) && m >= 1 && m <= 12);
+}
+
+export function isWinter(env: Env, date: string): boolean {
+  return winterMonths(env).includes(Number(date.slice(5, 7)));
+}
+
+/** "Nov–Feb" for consecutive months, else "Nov, Jan". */
+export function monthsText(months: number[]): string {
+  const names = months.map((m) => MONTHS[m - 1]!);
+  const consecutive = months.every((m, i) => i === 0 || m === (months[i - 1]! % 12) + 1);
+  return consecutive && months.length > 2 ? `${names[0]}–${names.at(-1)}` : names.join(", ");
 }
 
 export function ruleText(rule: OutdoorRule): string {
@@ -211,15 +249,25 @@ export async function rideWeatherSection(env: Env, now: Date, fetchImpl: typeof 
   try {
     const forecast = await fetchForecast(env, fetchImpl);
     const rule = outdoorRule(env);
+    const good = winterRule(env);
     const today = brusselsDate.format(now);
     const lines = forecast.daily.time.map((date) => {
-      const day = evaluateDay(forecast, date, rule, rule.minHours, date === today ? Number(brusselsHour.format(now)) + 1 : 0);
-      return `- ${dayName(date)}: ${day ? dayVerdict(day) : "no forecast"}`;
+      const fromHour = date === today ? Number(brusselsHour.format(now)) + 1 : 0;
+      const day = evaluateDay(forecast, date, rule, rule.minHours, fromHour);
+      const reallyGood = isWinter(env, date) && evaluateDay(forecast, date, good, good.minHours, fromHour)?.ok;
+      return `- ${dayName(date)}: ${day ? dayVerdict(day) : "no forecast"}${reallyGood ? " · ☀️ really good winter day" : ""}`;
     });
     const days = outdoorDays(env).map((d) => d[0]!.toUpperCase() + d.slice(1));
+    const months = forecast.daily.time.some((date) => isWinter(env, date)) ? winterMonths(env) : [];
     return [
       `Outdoor rule: ${ruleText(rule)}. Days 4–7 are less certain and are re-checked at 06:30 and 19:00.`,
       `Outdoor rides: Z2 rides only, on ${days.join(", ") || "no regular days"} or days covered by a "Home week" note. Interval rides stay indoor; rides with 📌 are never switched.`,
+      ...(months.length
+        ? [
+            `Winter (${monthsText(months)}): every ride is planned indoors, whatever the forecast. Plan or propose an outdoor ride only when Wout asks. ` +
+              `On a "☀️ really good winter day" (${ruleText(good)}) the Worker suggests riding outside itself; don't suggest it again.`,
+          ]
+        : []),
       ...lines,
     ].join("\n");
   } catch (err) {
@@ -247,6 +295,22 @@ interface Change {
 function changeLine(c: Change): string {
   const ride = [c.event.name || "Ride", c.event.moving_time ? formatDuration(c.event.moving_time) : ""].filter(Boolean).join(" · ");
   return `- ${dayName(c.day.date)} · ${ride} (planned ${c.planned}): now ${dayVerdict(c.day)}`;
+}
+
+/**
+ * The winter suggestion, posted by the Worker with ✅ Confirm. The text is the proposal the
+ * coach carries out on ✅ (proposal.ts), so it names the ride, its id and the window.
+ */
+export function suggestionText(s: Change): string {
+  const w = s.day.window!;
+  const ride = [s.event.name || "Ride", s.event.moving_time ? formatDuration(s.event.moving_time) : ""].filter(Boolean).join(" · ");
+  return [
+    `☀️ **${dayName(s.day.date)}: a really good day to ride outside**`,
+    `- Dry ${hh(w.from)}–${hh(w.to)} · feels ${s.day.feels!.min} to ${s.day.feels!.max} °C · wind ≤ ${s.day.maxWind} km/h`,
+    `- ${ride}, planned indoors`,
+    `✅ = make it an outdoor Z2 ride in that window. Ignore it and the ride stays indoors.`,
+    `-# Weather suggestion · Intervals event ${s.event.id}`,
+  ].join("\n");
 }
 
 export function weatherRequest(changes: Change[]): string {
@@ -291,14 +355,25 @@ export async function checkRideWeather(
   const forecast = await fetchForecast(env, fetchImpl);
   const rule = outdoorRule(env);
   const changes: Change[] = [];
+  const suggestions: Change[] = [];
   for (const event of rides) {
     const date = event.start_date_local.slice(0, 10);
     const needHours = Math.max(rule.minHours, Math.ceil((event.moving_time ?? 0) / 3600));
-    const day = evaluateDay(forecast, date, rule, needHours, date === today ? hour + 1 : 0);
+    const fromHour = date === today ? hour + 1 : 0;
+    const day = evaluateDay(forecast, date, rule, needHours, fromHour);
     if (!day) continue;
     const planned = plannedAs(event);
+    const z2OnOutdoorDay = isZ2(event) && isOutdoorDay(env, date, events);
+    if (planned === "indoor" && isWinter(env, date)) {
+      // Winter: no switch, only a suggestion on a really good day.
+      const good = evaluateDay(forecast, date, winterRule(env), needHours, fromHour);
+      if (z2OnOutdoorDay && good?.ok && !(await env.STATE.get(`suggest:${event.id}`))) {
+        suggestions.push({ event, planned, day: good });
+      }
+      continue;
+    }
     // A bad forecast sends any outdoor ride inside; only Z2 rides on outdoor days go out.
-    const mayGoOut = planned === "outdoor" || (isZ2(event) && isOutdoorDay(env, date, events));
+    const mayGoOut = planned === "outdoor" || z2OnOutdoorDay;
     const fits = day.ok && mayGoOut ? "outdoor" : "indoor";
     const key = `weather:${event.id}`;
     if (fits === planned) {
@@ -308,6 +383,10 @@ export async function checkRideWeather(
     }
     if ((await env.STATE.get(key)) === fits) continue;
     changes.push({ event, planned, day });
+  }
+  for (const s of suggestions) {
+    await postWebhook(env, { username: "Weather", content: suggestionText(s), components: proposalButtons() }, fetchImpl);
+    await env.STATE.put(`suggest:${s.event.id}`, "1", { expirationTtl: FLAG_TTL_S });
   }
   if (!changes.length) return 0;
 
@@ -323,17 +402,16 @@ export async function checkRideWeather(
     fetchImpl,
   );
 
-  const lines = ["🌦️ **Forecast changed: switching a planned ride**", ...changes.map(changeLine)];
   if (result.ok) {
-    lines.push("🧠 _Coach is switching it (about a minute)._");
-    if (result.sessionUrl) lines.push(sessionLine(result.sessionUrl));
+    // The coach's 🌦️ report is the only post; the watchdog warns if it never comes.
     for (const c of changes) {
       await env.STATE.put(`weather:${c.event.id}`, c.day.ok ? "outdoor" : "indoor", { expirationTtl: FLAG_TTL_S });
     }
-  } else {
-    // Not remembered, so the next check tries again.
-    lines.push(`⚠️ Couldn't start the coach (${result.error}). ${explainFireError(result)}`);
+    return changes.length;
   }
+  // Not remembered, so the next check tries again.
+  const lines = ["🌦️ **Forecast changed for a planned ride**", ...changes.map(changeLine)];
+  lines.push(`⚠️ Couldn't start the coach to switch it (${result.error}). ${explainFireError(result)}`);
   await postWebhook(env, { username: "Weather", content: lines.join("\n") }, fetchImpl);
-  return result.ok ? changes.length : 0;
+  return 0;
 }

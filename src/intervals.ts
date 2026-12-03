@@ -29,6 +29,8 @@ export interface IntervalsActivity {
 
 /** One detected segment of an activity. Intervals labels run and walk segments alike as WORK. */
 export interface ActivityInterval {
+  start_index?: number | null; // position in the activity's per-second streams
+  end_index?: number | null; // exclusive
   moving_time?: number | null; // seconds
   average_heartrate?: number | null;
   average_cadence?: number | null; // per leg: about 80 running, 55 walking
@@ -187,6 +189,17 @@ export async function getActivityIntervals(
   return ((await res.json()) as { icu_intervals?: ActivityInterval[] | null }).icu_intervals ?? [];
 }
 
+/**
+ * An activity's per-second cadence (steps per minute per leg, like the intervals' average_cadence).
+ * The laps follow the watch's workout steps, so a 60 s run step stays a 60 s lap when Wout walks
+ * its last 10 s: only this stream shows that.
+ */
+export async function getCadenceStream(env: Env, id: string, fetchImpl: typeof fetch = fetch): Promise<number[]> {
+  const res = await intervals(env, `/activity/${encodeURIComponent(id)}/streams?types=cadence`, {}, fetchImpl);
+  const streams = (await res.json()) as { type?: string; data?: (number | null)[] | null }[];
+  return (streams.find((s) => s.type === "cadence")?.data ?? []).map((c) => c ?? 0);
+}
+
 /** The messages under an activity, oldest first, without deleted ones. */
 export async function listActivityMessages(
   env: Env,
@@ -244,4 +257,39 @@ export async function updateActivity(
     { method: "PUT", body: JSON.stringify(fields) },
     fetchImpl,
   );
+}
+
+/** The fields a coach proposal may set on a calendar event (ops.ts checks them). */
+export interface EventFields {
+  start_date_local?: string;
+  end_date_local?: string;
+  category?: string;
+  type?: string;
+  name?: string;
+  description?: string; // workout steps in Intervals' workout syntax; planned events don't go to Strava
+  moving_time?: number;
+  indoor?: boolean;
+}
+
+export async function getEvent(env: Env, id: number, fetchImpl: typeof fetch = fetch): Promise<IntervalsEvent> {
+  const athlete = encodeURIComponent(env.INTERVALS_ATHLETE_ID);
+  const res = await intervals(env, `/athlete/${athlete}/events/${id}`, {}, fetchImpl);
+  return (await res.json()) as IntervalsEvent;
+}
+
+export async function createEvent(env: Env, fields: EventFields, fetchImpl: typeof fetch = fetch): Promise<IntervalsEvent> {
+  const athlete = encodeURIComponent(env.INTERVALS_ATHLETE_ID);
+  const res = await intervals(env, `/athlete/${athlete}/events`, { method: "POST", body: JSON.stringify(fields) }, fetchImpl);
+  return (await res.json()) as IntervalsEvent;
+}
+
+export async function updateEvent(env: Env, id: number, fields: EventFields, fetchImpl: typeof fetch = fetch): Promise<IntervalsEvent> {
+  const athlete = encodeURIComponent(env.INTERVALS_ATHLETE_ID);
+  const res = await intervals(env, `/athlete/${athlete}/events/${id}`, { method: "PUT", body: JSON.stringify(fields) }, fetchImpl);
+  return (await res.json()) as IntervalsEvent;
+}
+
+export async function deleteEvent(env: Env, id: number, fetchImpl: typeof fetch = fetch): Promise<void> {
+  const athlete = encodeURIComponent(env.INTERVALS_ATHLETE_ID);
+  await intervals(env, `/athlete/${athlete}/events/${id}`, { method: "DELETE" }, fetchImpl);
 }

@@ -14,4 +14,4 @@ Read-only: never write to the calendar in this run. Activities usually get analy
 - Then check FEEDBACK TREND in the main prompt, also when every new activity was already analysed.
 
 OUTPUT
-Start with "📊 **Activity check**". Verdict first, at most ~10 lines per activity. If nothing new is left after all and there's no trend to flag, post nothing and stop: the Worker doesn't wait for an answer to this task. A trend goes at the end, in a few lines. Post with `discord-post`, or `discord-post --confirm` if it contains a proposal.
+This is the short version of an analysis, for activities Wout didn't give feedback on. Per activity: a headline "📊 **<activity name> · <weekday> <day> · <verdict>**", then at most 3 bullets (key numbers, next step). At most 500 characters per activity. If nothing new is left after all and there's no trend to flag, post nothing and stop: the Worker doesn't wait for an answer to this task. A trend goes at the end, in 1–2 bullets. Post with `discord-post`, or `discord-post --confirm --ops /tmp/ops.json` if it contains a proposal (CALENDAR CHANGES in the main prompt).

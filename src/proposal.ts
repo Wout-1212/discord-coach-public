@@ -1,13 +1,17 @@
 import { dispatchToClaude } from "./dispatch.ts";
 import { editOriginal } from "./discord.ts";
+import { cancelProposal, executeProposal } from "./ops.ts";
 import { type Ctx, type Env, type Interaction, ResponseType, buttonRow } from "./types.ts";
 
 /**
  * ✅ Confirm / Cancel buttons under Coach proposals. The task adds them with
  * `discord-post --confirm` (cloud/discord-post builds the same custom_ids).
  *
- * ✅ starts the coach task with that exact proposal quoted, so a confirmation is tied to the
- * message you tapped, not to "whatever the Coach said last". Cancel only marks it cancelled.
+ * A proposal posted with `discord-post --confirm --ops` has its calendar changes stored in D1
+ * (ops.ts) and their id in the buttons ("proposal:confirm:<id>"): ✅ makes exactly those changes
+ * in Intervals right away, without a coach run. Without an id, ✅ starts the coach task with that
+ * exact proposal quoted, so a confirmation is tied to the message you tapped, not to "whatever the
+ * Coach said last". Cancel only marks it cancelled.
  * Buttons disappear after the first tap; `/coach yes` keeps working as before.
  *
  * The status line goes above the proposal: long messages are cut at the end (here and in the
@@ -24,11 +28,20 @@ const MAX_CONFIRMED_CHARS = 1_600;
 export const CONFIRMED_LINE = "✅ **Confirmed.** Applying it now…";
 export const CANCELLED_LINE = "❌ **Cancelled.** Nothing was changed.";
 
-export function proposalButtons() {
+export const APPLYING_LINE = "✅ **Confirmed.** Changing the calendar…";
+
+/** True for both button kinds: "proposal:confirm" and "proposal:confirm:<id>". */
+export const isProposalButton = (customId: string | undefined) => /^proposal:(confirm|cancel)(:[a-z0-9]+)?$/.test(customId ?? "");
+
+/** The stored proposal's id in a button's custom_id, if it has one. */
+export const proposalId = (customId: string | undefined) => /^proposal:(?:confirm|cancel):([a-z0-9]+)$/.exec(customId ?? "")?.[1];
+
+export function proposalButtons(id?: string) {
+  const suffix = id ? `:${id}` : "";
   return [
     buttonRow([
-      { style: 3, label: "✅ Confirm", custom_id: CONFIRM_ID },
-      { style: 2, label: "Cancel", custom_id: CANCEL_ID },
+      { style: 3, label: "✅ Confirm", custom_id: CONFIRM_ID + suffix },
+      { style: 2, label: "Cancel", custom_id: CANCEL_ID + suffix },
     ]),
   ];
 }
@@ -59,8 +72,31 @@ export async function handleProposalClick(
   if (await env.STATE?.get(lock)) return update(proposal.content);
   await env.STATE?.put(lock, "1", { expirationTtl: 86_400 });
 
-  if (interaction.data?.custom_id === CANCEL_ID) {
+  const customId = interaction.data?.custom_id;
+  const id = proposalId(customId);
+  if (customId?.startsWith(CANCEL_ID)) {
+    if (id) ctx.waitUntil(cancelProposal(env, id).catch((err) => console.error("cancel failed:", (err as Error).message)));
     return update(`${CANCELLED_LINE}\n\n${proposal.content}`);
+  }
+
+  if (id) {
+    // The Worker carries it out itself (ops.ts) and puts the result above the proposal.
+    ctx.waitUntil(
+      executeProposal(env, id, new Date(), fetchImpl)
+        .then((result) => editOriginal(env, interaction.token, `${result.lines.join("\n")}\n\n${proposal.content}`, fetchImpl))
+        .catch(async (err) => {
+          console.error("carrying out the proposal failed:", (err as Error).message);
+          await env.STATE?.delete(lock);
+          await editOriginal(
+            env,
+            interaction.token,
+            `⚠️ **Couldn't change the calendar** (${(err as Error).message}). Tap ✅ to try again.\n\n${proposal.content}`,
+            fetchImpl,
+            proposalButtons(id),
+          ).catch(() => undefined);
+        }),
+    );
+    return update(`${APPLYING_LINE}\n\n${proposal.content}`);
   }
 
   const shown =

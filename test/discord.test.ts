@@ -67,6 +67,23 @@ test("formatHistory: oldest first, labels speakers, skips the current interactio
 test("questionFromAck ignores status lines added below the marker", () => {
   const ack = `${buildAck("hi")}\n-# 🔗 [Cloud session](<https://claude.ai/code/s>)\n⚠️ No answer after 10 min.`;
   assert.equal(questionFromAck(ack), "hi");
+  assert.equal(questionFromAck("> two\n> lines\n⚠️ No answer after 10 min."), "two\nlines", "a tidied ack");
+});
+
+test("formatHistory: a tidied ack (the quoted question alone) is still Wout's question", () => {
+  const out = formatHistory(
+    [
+      {
+        id: "1",
+        content: "> cant do todays ride\n> move it?",
+        timestamp: "2026-11-03T14:00:00Z",
+        author: app,
+        interaction_metadata: { id: "older", user: owner },
+      },
+    ],
+    { applicationId: "app-1", ownerName: "Wout" },
+  );
+  assert.match(out, /\] Wout: cant do todays ride\nmove it\?$/);
 });
 
 test("formatHistory: Worker replies are System, webhook posts use their name", () => {

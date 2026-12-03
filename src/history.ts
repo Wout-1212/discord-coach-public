@@ -8,6 +8,7 @@ import {
   addDays,
   brusselsDate,
   getActivityIntervals,
+  getCadenceStream,
   listEvents,
   listRecentActivities,
   listWellness,
@@ -36,8 +37,8 @@ import type { Env } from "./types.ts";
  * source of truth: this only reads its numbers and sorts them. No scores, and missing data
  * stays missing. On top: data freshness, the morning check, and the Worker's two decisions
  * (ladder gate, plan check), then plan vs actual. Costs one activity list, one wellness and one
- * calendar read, one segments read per recent run and one messages read per activity of the
- * last 14 days.
+ * calendar read, one segments and one cadence-stream read per recent run and one messages read
+ * per activity of the last 14 days.
  */
 
 /** Intervals' self-rated fatigue scale, 1 = low … 4 = extreme, as the morning check shows it. */
@@ -65,6 +66,13 @@ const MIN_RUN_CADENCE = 70;
 const MAX_WALK_CADENCE = 62;
 const MIN_SEGMENT_S = 15; // the odd seconds left over when the watch stops
 const SAME_LENGTH_S = 3;
+// Per second (the cadence stream): a second is running at this cadence or more. A run step is a
+// lap with at least half its seconds running. The watch's cadence lags a few seconds when Wout
+// starts or stops, so the first START_GRACE_S of a step don't count, and only a walk of
+// CUT_SHORT_S or more at its end (or in the middle) counts as cutting it short.
+const RUNNING_SECOND_CADENCE = 66;
+const START_GRACE_S = 10;
+const CUT_SHORT_S = 4;
 
 const HISTORY_FIELDS = [
   "id",
@@ -90,24 +98,61 @@ const km = (metres: number) => `${(metres / 1000).toFixed(2)} km`;
 
 export interface RunSegments {
   count: number;
-  totalSeconds: number;
+  totalSeconds: number; // the run steps' length, as the laps say
   longestSeconds: number;
   sameLength: boolean;
   heartRate?: number; // time-weighted over the run segments
+  /** From the cadence stream only: seconds actually running, and the run steps Wout stopped early. */
+  runningSeconds?: number;
+  cutShort?: CutShort[];
 }
 
-/** The running part of a session, or undefined when run and walk can't be told apart. */
-export function runSegments(intervals: ActivityInterval[]): RunSegments | undefined {
-  const segments = intervals.filter((i) => (i.moving_time ?? 0) >= MIN_SEGMENT_S);
+export interface CutShort {
+  step: number; // 1 = the first run step
+  ranSeconds: number; // until the walk that ended it, or the running seconds when he walked in the middle
+  ofSeconds: number;
+  how: "stopped" | "walked in the middle";
+}
+
+/** Run steps found from the per-second cadence: a lap is a run step when most of its seconds are running. */
+function streamRunSteps(intervals: ActivityInterval[], cadence: number[]): RunSegments | undefined {
+  const laps = intervals.filter(
+    (i) => (i.moving_time ?? 0) >= MIN_SEGMENT_S && typeof i.start_index === "number" && typeof i.end_index === "number",
+  );
+  if (!laps.length || laps.some((l) => l.end_index! > cadence.length)) return undefined;
   const running: ActivityInterval[] = [];
-  for (const segment of segments) {
-    const cadence = segment.average_cadence;
-    if (typeof cadence !== "number") return undefined;
-    if (cadence >= MIN_RUN_CADENCE) running.push(segment);
-    else if (cadence > MAX_WALK_CADENCE) return undefined;
+  const cutShort: CutShort[] = [];
+  let runningSeconds = 0;
+  for (const lap of laps) {
+    const seconds = cadence.slice(lap.start_index!, lap.end_index!);
+    const isRunning = seconds.map((c) => c >= RUNNING_SECOND_CADENCE);
+    if (isRunning.filter(Boolean).length * 2 < seconds.length) continue; // a walk
+    running.push(lap);
+    const step = running.length;
+    const lastRun = isRunning.lastIndexOf(true);
+    const stoppedFor = seconds.length - 1 - lastRun;
+    // Walking stretches of CUT_SHORT_S or more between the start grace and the last running second.
+    let walkedInMiddle = 0;
+    let stretch = 0;
+    for (let t = START_GRACE_S; t <= lastRun; t++) {
+      if (isRunning[t]) {
+        if (stretch >= CUT_SHORT_S) walkedInMiddle += stretch;
+        stretch = 0;
+      } else stretch++;
+    }
+    // The start isn't counted against him: the watch's cadence needs a few seconds to catch up.
+    const ran = lastRun + 1 - walkedInMiddle;
+    runningSeconds += ran;
+    if (stoppedFor >= CUT_SHORT_S) cutShort.push({ step, ranSeconds: lastRun + 1, ofSeconds: seconds.length, how: "stopped" });
+    else if (walkedInMiddle >= CUT_SHORT_S) {
+      cutShort.push({ step, ranSeconds: ran, ofSeconds: seconds.length, how: "walked in the middle" });
+    }
   }
   if (!running.length) return undefined;
+  return { ...lapSummary(running), runningSeconds, cutShort };
+}
 
+function lapSummary(running: ActivityInterval[]): RunSegments {
   const seconds = running.map((s) => s.moving_time!);
   const totalSeconds = seconds.reduce((sum, s) => sum + s, 0);
   const withHeartRate = running.filter((s) => (s.average_heartrate ?? 0) > 0);
@@ -121,6 +166,40 @@ export function runSegments(intervals: ActivityInterval[]): RunSegments | undefi
       ? Math.round(withHeartRate.reduce((sum, s) => sum + s.average_heartrate! * s.moving_time!, 0) / weight)
       : undefined,
   };
+}
+
+/**
+ * The running part of a session, or undefined when run and walk can't be told apart. With the
+ * per-second cadence it also finds run steps Wout cut short; without it, only lap averages.
+ */
+export function runSegments(intervals: ActivityInterval[], cadence?: number[]): RunSegments | undefined {
+  if (cadence?.length) {
+    const fromStream = streamRunSteps(intervals, cadence);
+    if (fromStream) return fromStream;
+  }
+  const segments = intervals.filter((i) => (i.moving_time ?? 0) >= MIN_SEGMENT_S);
+  const running: ActivityInterval[] = [];
+  for (const [i, segment] of segments.entries()) {
+    const cadence = segment.average_cadence;
+    if (typeof cadence !== "number") return undefined;
+    if (cadence >= MIN_RUN_CADENCE) running.push(segment);
+    // A brisk 5-min warm-up or cool-down walk can sit just above the walk line (63 on 14 Nov):
+    // at the very start or end it's the walk, not a run. In the middle it's too close to call.
+    else if (cadence > MAX_WALK_CADENCE && i !== 0 && i !== segments.length - 1) return undefined;
+  }
+  if (!running.length) return undefined;
+  return lapSummary(running);
+}
+
+/** "run 4 stopped at 0:50 of 1:00, run 7 walked in the middle (0:44 of 1:00 running)". */
+export function cutShortText(cuts: CutShort[]): string {
+  return cuts
+    .map((c) =>
+      c.how === "stopped"
+        ? `run ${c.step} stopped at ${clock(c.ranSeconds)} of ${clock(c.ofSeconds)}`
+        : `run ${c.step} walked in the middle (${clock(c.ranSeconds)} of ${clock(c.ofSeconds)} running)`,
+    )
+    .join(", ");
 }
 
 /** "10×45 s", "continuous" or "4 run segments, longest 2:10". */
@@ -162,8 +241,19 @@ function feedbackText(a: IntervalsActivity): string {
 }
 
 function recentRunLine(a: IntervalsActivity, s: RunSegments | undefined): string {
+  const runningTime =
+    s?.runningSeconds !== undefined && s.cutShort?.length
+      ? `${clock(s.runningSeconds)} of ${clock(s.totalSeconds)} running`
+      : s
+        ? `${clock(s.totalSeconds)} running`
+        : "";
+  const cuts = s?.cutShort?.length
+    ? `⚠️ ${s.cutShort.length} of ${s.count} run steps cut short (${cutShortText(s.cutShort)})`
+    : s?.cutShort
+      ? "every run step full"
+      : "";
   const running = s
-    ? [structure(s), `${clock(s.totalSeconds)} running`, s.heartRate ? `run HR ${s.heartRate}` : ""].filter(Boolean).join(", ")
+    ? [structure(s), runningTime, cuts, s.heartRate ? `run HR ${s.heartRate}` : ""].filter(Boolean).join(", ")
     : "run and walk segments unclear";
   const session = [a.distance ? km(a.distance) : "", a.moving_time ? clock(a.moving_time) : ""].filter(Boolean).join(", ");
   return `- ${shortDate(dayOf(a))}: ${[running, session, feedbackText(a)].filter(Boolean).join(" · ")}`;
@@ -478,11 +568,14 @@ export async function loadTrainingData(env: Env, now: Date, fetchImpl: typeof fe
 
   const activities = await listRecentActivities(env, now, HISTORY_DAYS, fetchImpl, undefined, HISTORY_FIELDS);
   const latestRuns = activities.filter(isRun).slice(0, DETAILED_RUNS);
-  const [details, notes] = await Promise.all([
+  const [details, cadences, notes] = await Promise.all([
     Promise.all(latestRuns.map((r) => quietly(`segments of ${r.id}`, getActivityIntervals(env, r.id, fetchImpl)))),
+    Promise.all(latestRuns.map((r) => quietly(`cadence of ${r.id}`, getCadenceStream(env, r.id, fetchImpl)))),
     recentNotes(env, activities, today, PAIN_DAYS, fetchImpl),
   ]);
-  const segments = new Map(latestRuns.map((r, i) => [r.id, details[i] ? runSegments(details[i]) : undefined]));
+  const segments = new Map(
+    latestRuns.map((r, i) => [r.id, details[i] ? runSegments(details[i], cadences[i]) : undefined]),
+  );
   return { today, activities, events: await events, wellness: await wellness, segments, notes };
 }
 

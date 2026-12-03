@@ -101,6 +101,20 @@ test("runSegments: says nothing rather than guess", () => {
   assert.equal(runSegments([walk(1800)]), undefined, "no running at all");
   assert.equal(runSegments([{ moving_time: 1900, average_cadence: 66 }]), undefined, "too close to call");
   assert.equal(runSegments([{ moving_time: 1900 }]), undefined, "no cadence");
+  const run45 = { moving_time: 45, average_cadence: 82, average_heartrate: 134 };
+  assert.equal(runSegments([walk(300), run45, { moving_time: 90, average_cadence: 66 }, run45, walk(300)]), undefined, "unclear in the middle");
+});
+
+test("runSegments: a brisk warm-up or cool-down walk just over the walk line is still the walk (14 Nov)", () => {
+  const brisk = (moving_time: number, average_cadence: number) => ({ moving_time, average_cadence, average_heartrate: 122 });
+  const reps = Array.from({ length: 10 }, () => [
+    { moving_time: 45, average_cadence: 82, average_heartrate: 134 },
+    { moving_time: 90, average_cadence: 56, average_heartrate: 129 },
+  ]).flat();
+  const s = runSegments([brisk(301, 63.1), ...reps, brisk(300, 62.1), { moving_time: 12, average_cadence: 47 }]);
+  assert.equal(s?.count, 10);
+  assert.equal(s?.longestSeconds, 45);
+  assert.equal(s?.heartRate, 134);
 });
 
 test("plannedRunSeconds: adds up the run steps, repeats included", () => {
@@ -286,7 +300,8 @@ test("historySection: reads the list once, segments for the last 3 runs, message
   assert.equal(calls.filter((c) => c.url.endsWith("/intervals")).length, 3);
   assert.equal(calls.filter((c) => c.url.endsWith("/messages")).length, 4, "the 4 runs since 24 Oct");
   assert.match(calls.find((c) => c.url.includes("/events"))!.url, /oldest=2026-10-31&newest=2026-11-21/, "last 7 days too");
-  assert.equal(calls.length, 10);
+  assert.equal(calls.filter((c) => c.url.includes("/streams?types=cadence")).length, 3, "one cadence stream per detailed run");
+  assert.equal(calls.length, 13);
 
   assert.match(text, /^Data as of Sat 7 Nov, 21:00 \(Brussels\): wellness \(HRV\/RHR\) last recorded 6 Nov · last run 4 Nov · last ride none in 90 days$/m);
   assert.match(text, /^Morning check \(today\): not answered yet$/m);

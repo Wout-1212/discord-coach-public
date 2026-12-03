@@ -1,4 +1,4 @@
-import { DISCORD_API, USER_AGENT, editOriginal, fetchRecentMessages, postWebhook } from "./discord.ts";
+import { ACK_MARKER, DISCORD_API, USER_AGENT, editOriginal, fetchRecentMessages, postWebhook } from "./discord.ts";
 import type { DiscordMessage, Env } from "./types.ts";
 
 /**
@@ -7,6 +7,8 @@ import type { DiscordMessage, Env } from "./types.ts";
  * and, if no Coach reply was posted since, adds a warning with the session link.
  * Automated runs (automated.ts) have no interaction token: their warning is a new message.
  * A run with `pin` gets its answer pinned (pinned messages survive the 24 h cleanup).
+ * Once the answer is in, the ack is tidied: the "Coach is on it" line and the session link go,
+ * the quoted question stays (it's the history's record of what Wout asked).
  */
 
 const PREFIX = "pending:";
@@ -23,6 +25,9 @@ export interface PendingRun {
 
 // discord-post sends the parts of a long reply 0.6 s apart.
 const PART_GAP_MS = 30_000;
+// An answer counts as complete once its last part is this old (so a pin gets every part).
+const SETTLE_MS = 60_000;
+const SESSION_LINE_START = "-# 🔗 [Cloud session]";
 
 function isCoachPost(m: DiscordMessage): boolean {
   return !!m.webhook_id && m.author?.username === "Coach";
@@ -49,6 +54,15 @@ export function answerToPin(recent: DiscordMessage[], firedAt: number, prefix?: 
 /** "-# 🔗 [Cloud session](<url>)": a small line under the ack. `<…>` stops Discord's link preview. */
 export function sessionLine(url: string): string {
   return `-# 🔗 [Cloud session](<${url}>)`;
+}
+
+/** The ack without its status lines: "> question", or "✅ **Confirmed.**" above a confirmed proposal. */
+export function tidyAck(message: string): string {
+  return message
+    .split("\n")
+    .filter((line) => line !== ACK_MARKER && !line.startsWith(SESSION_LINE_START))
+    .map((line) => (line === "✅ **Confirmed.** Applying it now…" ? "✅ **Confirmed.**" : line))
+    .join("\n");
 }
 
 export function warningLine(minutes: number, sessionUrl?: string): string {
@@ -83,10 +97,23 @@ export async function checkPendingRuns(
       await env.STATE.delete(name);
       continue;
     }
-    if (now - run.firedAt < minutes * 60_000) continue;
+    const due = now - run.firedAt >= minutes * 60_000;
+    // Before the deadline only runs whose ack can be tidied are worth a look.
+    if (!due && !run.token && !run.pin) continue;
 
     const recent = await fetchRecentMessages(env, run.channelId, 20, fetchImpl);
     const answers = recent.filter((m) => isCoachPost(m) && Date.parse(m.timestamp) > run.firedAt);
+    const lastAnswer = Math.max(0, ...answers.map((m) => Date.parse(m.timestamp)));
+    if (!due && !(answers.length && now - lastAnswer >= SETTLE_MS)) continue;
+    if (answers.length && run.token) {
+      const tidy = tidyAck(run.message);
+      // The token lasts 15 min; a later answer keeps its status lines.
+      if (tidy !== run.message) {
+        await editOriginal(env, run.token, tidy, fetchImpl).catch((err) =>
+          console.error("tidying the ack failed:", (err as Error).message),
+        );
+      }
+    }
     if (answers.length && run.pin) {
       const ids = answerToPin(recent, run.firedAt, run.pinPrefix);
       try {

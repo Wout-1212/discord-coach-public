@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { analysisRequest, isRecent } from "../src/analysis.ts";
+import { FEEL_WAIT_MS, analysisRequest, isRecent, startFeelAnalyses } from "../src/analysis.ts";
 import { handleRequest } from "../src/index.ts";
 import { nudgeMessage } from "../src/nudge.ts";
 import { makeCtx, makeEnv, makeFetch, makeKV, makeSigner, signedRequest } from "./helpers.ts";
@@ -38,7 +38,7 @@ async function setup(opts: { activity?: typeof run; fire?: boolean; kv?: Record<
     await settle();
     return res;
   };
-  return { env, data, calls, send };
+  return { env, data, calls, send, fetchImpl };
 }
 
 const fires = (calls: { url: string }[]) => calls.filter((c) => c.url.includes("anthropic.com"));
@@ -145,18 +145,90 @@ test("pain before the analysis only waits; after it, one follow-up", async () =>
   assert.equal(fires(after.calls).length, 1, "one follow-up per activity");
 });
 
-test("a feel tap alone doesn't start the coach", async () => {
-  const { calls, send } = await setup();
-  const tap = { ...note(""), type: 3, data: { custom_id: `feel:${run.id}:2`, component_type: 2 } };
-  await send(tap);
+const feelTap = () => ({ ...note(""), type: 3, data: { custom_id: `feel:${run.id}:2`, component_type: 2 } });
+
+test("a feel tap queues the analysis: it starts a few minutes later, with the feel in it", async () => {
+  const { env, data, calls, send, fetchImpl } = await setup();
+  await send(feelTap());
   assert.ok(calls.some((c) => c.method === "PUT"), "saved");
-  assert.equal(fires(calls).length, 0);
+  assert.equal(fires(calls).length, 0, "not right away: a note may follow");
+  const shown = lastEdit(calls);
+  assert.match(shown.content, /📝 Feel saved: \*\*Good\*\* \(2\/5\)\.\n🧠 _Analysis in a few minutes\. Want your note in it\? Add it with 📝 now\._$/);
+
+  const queued = JSON.parse(data.get("feel-analyses")!) as { at: number }[];
+  assert.equal(queued.length, 1);
+  const at = queued[0]!.at;
+  assert.equal(await startFeelAnalyses(env, new Date(at + 60_000), makeFetch(() => Response.json({})).fetchImpl), 0, "too soon");
+
+  const before = calls.length;
+  assert.equal(await startFeelAnalyses(env, new Date(at + FEEL_WAIT_MS), fetchImpl), 1);
+  const [fire] = fires(calls.slice(before));
+  assert.match(JSON.parse(fire!.body!).text as string, /Just given: feel Good \(2\/5\)\./);
+  assert.equal(data.has("feel-analyses"), false);
+  const edit = calls.slice(before).find((c) => c.method === "PATCH" && c.url.startsWith(`${WEBHOOK}/messages/nudge-1`))!;
+  const body = JSON.parse(edit.body!) as { content: string; components: { components: { custom_id: string }[] }[] };
+  assert.match(body.content, /\(2\/5\)\.\n🧠 _Coach is analysing it/);
+  assert.doesNotMatch(body.content, /Analysis in a few minutes/);
+  assert.deepEqual(body.components.map((r) => r.components[0]!.custom_id), [`pain:${run.id}`], "no note button once it's started");
+});
+
+test("a note right after a feel tap starts the analysis at once, and the tap starts nothing more", async () => {
+  const { env, data, calls, send } = await setup();
+  await send(feelTap());
+  await send(note("legs heavy"));
+  assert.equal(fires(calls).length, 1);
+  assert.equal(data.has("feel-analyses"), false, "the tap left the queue");
+  assert.doesNotMatch(lastEdit(calls).content, /Analysis in a few minutes/);
+  assert.equal(await startFeelAnalyses(env, new Date(Date.now() + 10 * 60_000)), 0);
+});
+
+test("a feel tap after a full analysis queues nothing; after the 20:35 check it does", async () => {
+  const done = await setup({ kv: { [`analysed:${run.id}`]: "1" } });
+  await done.send(feelTap());
+  assert.equal(done.data.has("feel-analyses"), false);
+  assert.match(lastEdit(done.calls).content, /Add your RPE and a note with 📝/);
+
+  const checked = await setup({ kv: { [`analysed:${run.id}`]: "checked" } });
+  await checked.send(feelTap());
+  assert.ok(checked.data.has("feel-analyses"), "the 20:35 check alone doesn't count as analysed");
+});
+
+test("feedback after the 20:35 activity check still starts a full analysis (19 Nov)", async () => {
+  // The check covered the run before Wout's note came in; the note must not be ignored.
+  const { data, calls, send } = await setup({ kv: { [`analysed:${run.id}`]: "checked" } });
+  await send(feedbackCommand());
+  assert.equal(fires(calls).length, 1);
+  assert.equal(data.get(`analysed:${run.id}`), "1");
+  await send(note("and another"));
+  assert.equal(fires(calls).length, 1, "once analysed with feedback, not again");
+
+  const failed = await setup({ kv: { [`analysed:${run.id}`]: "checked" }, fire: false });
+  await failed.send(feedbackCommand());
+  assert.equal(failed.data.get(`analysed:${run.id}`), "checked", "a failed start keeps the check's mark");
+});
+
+test("/feedback shows the result on the activity's nudge post and stops a later nudge", async () => {
+  const nudgePost = JSON.stringify({ id: "m9", content: nudgeMessage(run).content });
+  const { data, calls, send } = await setup({ kv: { [`nudge-post:${run.id}`]: nudgePost } });
+  await send(feedbackCommand());
+  assert.ok(data.has(`nudged:${run.id}`));
+  const edits = calls.filter((c) => c.method === "PATCH" && c.url.startsWith(`${WEBHOOK}/messages/m9`));
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0]!.url, `${WEBHOOK}/messages/m9?with_components=true`);
+  const body = JSON.parse(edits[0]!.body!) as { content: string; components: { components: { custom_id: string }[] }[] };
+  assert.match(body.content, /^🏃 New activity: .*\n📝 Feedback saved on .*\n🧠 _Coach is analysing it/s);
+  assert.doesNotMatch(body.content, /How did it feel\? Tap one/);
+  assert.deepEqual(
+    body.components.map((row) => row.components[0]!.custom_id),
+    [`pain:${run.id}`],
+    "feel and note buttons go, the pain button stays",
+  );
 });
 
 test("/feedback starts the analysis for a recent activity, not for an old one", async () => {
   const recent = await setup();
   const res = await recent.send(feedbackCommand());
-  assert.deepEqual(await res.json(), { type: 5 });
+  assert.deepEqual(await res.json(), { type: 5, data: { flags: 64 } }, "only Wout sees the reply");
   assert.equal(fires(recent.calls).length, 1);
   const edits = recent.calls.filter((c) => c.method === "PATCH").map((c) => JSON.parse(c.body!).content as string);
   assert.equal(edits.length, 2, "shown first, then the analysis line added");

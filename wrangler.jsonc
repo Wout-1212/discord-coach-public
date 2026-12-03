@@ -40,6 +40,12 @@
     // only when a calendar note with "Home week" in its name covers them.
     // Internship phase: change to "sat,sun".
     "OUTDOOR_DAYS": "fri,sat,sun",
+    // Winter: rides stay indoors and never switch out by themselves. On a really good day (dry
+    // window as above, feels-like ≥ WINTER_GOOD_FEELS_C, wind < WINTER_GOOD_WIND_KMH) a Z2 ride
+    // gets a "Weather" suggestion with ✅ Confirm. "none" turns winter off.
+    "WINTER_MONTHS": "11,12,1,2",
+    "WINTER_GOOD_FEELS_C": "8",
+    "WINTER_GOOD_WIND_KMH": "20",
     // Run/walk ladder gate (src/ladder.ts): a session is only "clean" when the HR of its run
     // segments stays at or under this cap. 149 = top of run Z1; the run zones are provisional.
     "RUN_HR_CAP": "149"
@@ -49,7 +55,19 @@
   // Created with `npx wrangler kv namespace create discord-coach-state`.
   "kv_namespaces": [{ "binding": "STATE", "id": "YOUR_KV_NAMESPACE_ID" }],
 
-  // Every 5 minutes: watchdog; every 15: activity nudges; at the top of the hour: cleanup;
+  // The coach's memory, decision log, flags and stored proposals (src/memory.ts, src/ops.ts).
+  // Free plan. Created with `npx wrangler d1 create discord-coach`; tables: `npm run db:migrate`.
+  // The coach reaches it through /coach-api with the COACH_API_TOKEN secret (`wrangler secret put`).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "discord-coach",
+      "database_id": "YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Every 5 minutes: watchdog and activity nudges; at the top of the hour: cleanup;
   // 06:30 and 19:00 Brussels: ride weather check.
   "triggers": { "crons": ["*/5 * * * *"] }
 }

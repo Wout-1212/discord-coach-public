@@ -1,7 +1,8 @@
 import { deleteOldMessages } from "./cleanup.ts";
+import { handleCoachApi } from "./coach-api.ts";
 import { dispatchToClaude } from "./dispatch.ts";
 import { buildAck, editOriginal } from "./discord.ts";
-import { feedbackAndAnalyse } from "./analysis.ts";
+import { feedbackAndAnalyse, startFeelAnalyses } from "./analysis.ts";
 import { activityChoices, readFeedbackOptions } from "./feedback.ts";
 import { runSafely } from "./health.ts";
 import {
@@ -18,7 +19,7 @@ import {
   savePainFromModal,
 } from "./nudge.ts";
 import { readPlanDay, showPlan } from "./plan.ts";
-import { CANCEL_ID, CONFIRM_ID, handleProposalClick } from "./proposal.ts";
+import { handleProposalClick, isProposalButton } from "./proposal.ts";
 import { reportRequest } from "./report.ts";
 import { showStatus } from "./status.ts";
 import {
@@ -87,6 +88,9 @@ export async function handleRequest(
   if (request.method === "GET" && url.pathname === "/") {
     return new Response("discord-coach is running. Discord sends interactions to /interactions.");
   }
+  if (url.pathname === "/coach-api" || url.pathname.startsWith("/coach-api/")) {
+    return handleCoachApi(request, env, fetchImpl);
+  }
   if (request.method !== "POST" || url.pathname !== "/interactions") {
     return new Response("Not found", { status: 404 });
   }
@@ -126,7 +130,7 @@ export async function handleRequest(
   if (interaction.type === InteractionType.MessageComponent) {
     if (!isOwner) return ephemeral("This coach is private.");
     const customId = interaction.data?.custom_id;
-    if (customId === CONFIRM_ID || customId === CANCEL_ID) {
+    if (isProposalButton(customId)) {
       return handleProposalClick(interaction, OWNER_NAME, env, ctx, fetchImpl);
     }
     if (isFeelButton(customId)) {
@@ -203,12 +207,13 @@ export async function handleRequest(
       return ephemeral("Add at least one of `feel`, `rpe` or `notes`, e.g. `/feedback feel:Good rpe:6`.");
     }
     // Saved, shown, then the analysis starts (analysis.ts), so the reply doesn't wait for it.
+    // Only Wout sees the reply: the result also goes on the activity's nudge post.
     ctx.waitUntil(
       feedbackAndAnalyse(env, interaction.token, input, new Date(), fetchImpl).catch((err) =>
         console.error("feedback reply failed:", (err as Error).message),
       ),
     );
-    return json({ type: ResponseType.DeferredChannelMessage });
+    return json({ type: ResponseType.DeferredChannelMessage, data: { flags: MessageFlags.Ephemeral } });
   }
 
   const question =
@@ -242,10 +247,12 @@ export async function handleRequest(
  */
 export async function scheduled(scheduledTime: number, env: Env): Promise<void> {
   const minute = new Date(scheduledTime).getUTCMinutes();
-  const jobs = [runSafely(env, "watchdog", () => checkPendingRuns(env, scheduledTime))];
-  if (minute % 15 < 5) {
-    jobs.push(runSafely(env, "activity nudges", () => nudgeNewActivities(env, new Date(scheduledTime))));
-  }
+  const jobs = [
+    runSafely(env, "watchdog", () => checkPendingRuns(env, scheduledTime)),
+    // Every tick, so the feedback post comes within 5 minutes of the sync.
+    runSafely(env, "activity nudges", () => nudgeNewActivities(env, new Date(scheduledTime))),
+    runSafely(env, "feel-tap analyses", () => startFeelAnalyses(env, new Date(scheduledTime))),
+  ];
   if (minute < 5) {
     jobs.push(runSafely(env, "cleanup", () => deleteOldMessages(env, scheduledTime)));
   }

@@ -7,11 +7,12 @@ import type { Env } from "./types.ts";
 
 /**
  * The run/walk ladder as code: the Worker decides the level, the coach explains it. Levels and
- * rules are the `running-zone-workouts` skill, section 5, and the pain rule in section 6 of the
- * context doc. Change them here (and in the skill), deliberately:
+ * rules are the `running-zone-workouts` skill (.claude/skills/), section 5, and the pain rule in
+ * coach/coaching-principles.md (Health). Change them here (and in the skill), deliberately; the
+ * Rules block (rules.ts) shows the coach the new numbers by itself:
  *  - advance one level after 2 clean sessions in a row at the current level;
  *  - a clean session: run-segment HR at or under the cap, no pain above 2/10, it didn't feel
- *    Poor or Weak, and the next morning wasn't worse (and was checked, for runs from 15 Nov 2026
+ *    Poor or Weak, every run step run in full (cadence stream), and the next morning wasn't worse (and was checked, for runs from 15 Nov 2026
  *    on: the morning check only exists since then);
  *  - drop one level after a bad session (pain above 2/10, worse next morning, had to stop)
  *    or 8+ days without a run;
@@ -40,11 +41,11 @@ export const LEVELS: Level[] = [
   { n: 11, structure: "30 min continuous", longestS: 1800, totalS: 40 * 60 },
 ];
 
-const MAX_PAIN = 2; // /10 during runs (context doc section 6)
-const MISSED_DAYS = 8;
-const OPEN_PAIN_DAYS = 14;
+export const MAX_PAIN = 2; // /10 during runs (coach/coaching-principles.md, Health)
+export const MISSED_DAYS = 8;
+export const OPEN_PAIN_DAYS = 14;
 const LEVEL_TOLERANCE = 0.15;
-const DEFAULT_HR_CAP = 149; // run Z1 top; the run zones are provisional (context doc section 7)
+const DEFAULT_HR_CAP = 149; // run Z1 top; the run zones are provisional (Coach memory, baseline)
 // The first 08:00 morning check (checkin.ts went live the evening of 15 Nov). A run whose next
 // morning came before it couldn't be checked, so a missing answer doesn't count against it.
 const FIRST_MORNING_CHECK = "2026-11-16";
@@ -95,6 +96,10 @@ export function sessionVerdict(run: IntervalsActivity, segments: RunSegments | u
   if (segments?.heartRate === undefined) notClean.push("run HR unknown");
   else if (segments.heartRate > cap) notClean.push(`run HR ${segments.heartRate} over the ${cap} cap`);
   if ((run.feel ?? 0) >= 4) notClean.push(`felt ${FEEL_LABELS[run.feel! - 1]}`);
+  // From the cadence stream: a run step he stopped early wasn't the level he was running.
+  if (segments?.cutShort?.length) {
+    notClean.push(`${segments.cutShort.length} of ${segments.count} run steps cut short`);
+  }
 
   const level = runLevel(run, segments);
   if (bad.length) return { run, level, verdict: "bad", reasons: bad };

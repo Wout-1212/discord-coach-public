@@ -22,8 +22,26 @@ export interface Env {
   OUTDOOR_MAX_WIND_KMH?: string;
   OUTDOOR_MIN_HOURS?: string;
   OUTDOOR_DAYS?: string; // weekdays an indoor Z2 ride may go outdoors, "fri,sat,sun"; plus "Home week" notes
+  WINTER_MONTHS?: string; // "11,12,1,2": rides stay indoors, only a suggestion on a really good day; "none" = no winter
+  WINTER_GOOD_FEELS_C?: string; // a really good winter day (weather.ts), defaults 8 °C and wind under 20 km/h
+  WINTER_GOOD_WIND_KMH?: string;
   RUN_HR_CAP?: string; // run-segment HR cap for the ladder gate (ladder.ts), default 149 = run Z1 top
   STATE?: KV; // KV namespace: pending requests, nudged activities, button locks, weather flags
+  DB?: D1; // D1 database: the coach's memory, decision log, flags and proposals (migrations/)
+  COACH_API_TOKEN?: string; // secret, shared with the cloud environment: the coach's /coach-api calls
+}
+
+/** The part of Cloudflare's D1 API we use. */
+export interface D1 {
+  prepare(sql: string): D1Statement;
+  batch(statements: D1Statement[]): Promise<unknown[]>;
+}
+
+export interface D1Statement {
+  bind(...values: unknown[]): D1Statement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  run(): Promise<{ meta: { last_row_id: number; changes: number } }>;
 }
 
 /** The part of Cloudflare's KV namespace API we use. */

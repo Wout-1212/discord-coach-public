@@ -5,8 +5,9 @@ import { formatBrusselsTime } from "./discord.ts";
  * use it: only the "message" section is an instruction; history is context only.
  * `proposal`: the Coach message the owner confirmed with the ✅ button.
  * `automated`: set when the Worker itself asks (e.g. "weather check"), not the owner.
+ * `rules`: the hard rules (rules.ts). `memory`: facts, decision log and flags (memory.ts).
  * `weather`: the ride weather block (weather.ts).
- * `trainingHistory`: the training history block (history.ts). Both sit before the channel
+ * `trainingHistory`: the training history block (history.ts). All sit before the channel
  * history, because the text is cut off at the end when it's too long.
  */
 export function buildTaskText(input: {
@@ -16,6 +17,8 @@ export function buildTaskText(input: {
   historyNote?: string;
   proposal?: string;
   automated?: string;
+  rules?: string;
+  memory?: string;
   weather?: string;
   trainingHistory?: string;
   now?: Date;
@@ -41,6 +44,8 @@ export function buildTaskText(input: {
           "",
         ]
       : []),
+    ...(input.rules ? ["=== Rules (enforced by the Worker's code) ===", input.rules.trim(), ""] : []),
+    ...(input.memory ? ["=== Coach memory (D1, change it with coach-api) ===", input.memory.trim(), ""] : []),
     ...(input.weather
       ? ["=== Ride weather, next 7 days (Open-Meteo, outdoor rule applied by the Worker) ===", input.weather.trim(), ""]
       : []),

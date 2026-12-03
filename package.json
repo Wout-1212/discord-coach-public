@@ -11,6 +11,10 @@
     "register": "node --env-file=.dev.vars scripts/register-commands.mjs",
     "webhook": "node --env-file=.dev.vars scripts/create-webhook.mjs",
     "setup-script": "node scripts/build-setup-script.mjs",
+    "move-notes": "node --env-file=.dev.vars scripts/move-notes.mjs",
+    "db:migrate": "wrangler d1 migrations apply discord-coach --remote",
+    "db:migrate:local": "wrangler d1 migrations apply discord-coach --local",
+    "db:seed": "wrangler d1 execute discord-coach --remote --file scripts/seed-memory.sql",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\""
   },

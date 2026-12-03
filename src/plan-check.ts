@@ -4,16 +4,16 @@ import { levelInName } from "./ladder.ts";
 import { HARD_NAME, SPIKE_FACTOR, dayLabel, dayOf, daysBetween, sportOf, spikeRatio, weekStart, weekdayOf } from "./sessions.ts";
 
 /**
- * The plan check: the calendar's next 14 days against Wout's hard rules (context doc sections
- * 3, 10 and 11), worked out by the Worker. The coach may not propose or write a plan that
+ * The plan check: the calendar's next 14 days against Wout's hard rules (the Rules block,
+ * rules.ts, prints them for the coach), worked out by the Worker. The coach may not propose or write a plan that
  * breaks one. Done sessions of the current week count too (a third run, a second quality ride).
  */
 
-const AHEAD_DAYS = 14;
-const MAX_RUNS_PER_WEEK = 2;
-const MAX_INDOOR_S = 2 * 3600;
-const RUN_DAYS = [1, 2, 3, 4]; // Mon–Thu
-const RIDE_DAYS = [5, 6, 0]; // Fri–Sun, other days only in a Home week
+export const AHEAD_DAYS = 14;
+export const MAX_RUNS_PER_WEEK = 2;
+export const MAX_INDOOR_S = 2 * 3600;
+export const RUN_DAYS = [1, 2, 3, 4]; // Mon–Thu
+export const RIDE_DAYS = [5, 6, 0]; // Fri–Sun, other days only in a Home week
 const HOME_WEEK = /home ?week/i;
 
 interface Item {

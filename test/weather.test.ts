@@ -12,11 +12,14 @@ import {
   outdoorDays,
   outdoorRule,
   rideWeatherSection,
+  winterMonths,
 } from "../src/weather.ts";
 import { makeEnv, makeFetch, makeKV } from "./helpers.ts";
 
 const RULE = { minFeelsC: 5, maxWindKmh: 30, minHours: 3 };
 const NOW = new Date("2026-11-05T18:00:00Z"); // Thursday, 19:00 in Brussels
+// November is winter by default; most tests check the rest of the year.
+const NO_WINTER = { WINTER_MONTHS: "none" };
 
 interface Hour {
   feels?: number;
@@ -111,8 +114,8 @@ test("isWeatherCheckTime: 06:30 and 19:00 Brussels, one cron tick each", () => {
 test("rideWeatherSection: one line per forecast day; today starts after the current hour", async () => {
   const dates = ["2026-11-05", "2026-11-06", "2026-11-07"];
   const { fetchImpl, calls } = makeFetch(() => Response.json(forecast(dates)));
-  const text = await rideWeatherSection(makeEnv("k"), new Date("2026-11-05T12:30:00Z"), fetchImpl);
-  assert.match(calls[0]!.url, /latitude=50\.85&longitude=4\.35/);
+  const text = await rideWeatherSection({ ...makeEnv("k"), ...NO_WINTER }, new Date("2026-11-05T12:30:00Z"), fetchImpl);
+  assert.match(calls[0]!.url, /latitude=50.85&longitude=4.35/);
   assert.match(calls[0]!.url, /timezone=Europe%2FBrussels/);
   assert.equal(
     text,
@@ -149,9 +152,9 @@ const indoorSun: IntervalsEvent = {
 const run: IntervalsEvent = { id: 23, start_date_local: "2026-11-06T00:00:00", category: "WORKOUT", type: "Run" };
 const DATES = ["2026-11-05", "2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09", "2026-11-10", "2026-11-11"];
 
-function setup(f: Forecast, events: IntervalsEvent[], kvInitial: Record<string, string> = {}, fire = true) {
+function setup(f: Forecast, events: IntervalsEvent[], kvInitial: Record<string, string> = {}, fire = true, winter = false) {
   const { kv, data } = makeKV(kvInitial);
-  const env = { ...makeEnv("k"), STATE: kv, DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/x", COACH_CHANNEL_ID: "chan-1" };
+  const env = { ...makeEnv("k"), ...(winter ? {} : NO_WINTER), STATE: kv, DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/x", COACH_CHANNEL_ID: "chan-1" };
   const { fetchImpl, calls } = makeFetch((call) => {
     if (call.url.includes("intervals.icu")) return Response.json(events);
     if (call.url.includes("open-meteo.com")) return Response.json(f);
@@ -174,7 +177,7 @@ test("checkRideWeather: nothing posted when the plan matches the forecast", asyn
   assert.match(calls[0]!.url, /events\?oldest=2026-10-23&newest=2026-11-08/, "evening: today skipped; 2 weeks back for notes");
 });
 
-test("checkRideWeather: flips start the coach once, with a notice in #coach", async () => {
+test("checkRideWeather: flips start the coach once; its report is the only post", async () => {
   // Saturday turns windy (outdoor no longer fits), Sunday is dry (the indoor ride could go out).
   const f = forecast(DATES, { "2026-11-07": range(8, 17, { wind: 40 }) });
   const { env, data, fetchImpl, calls } = setup(f, [outdoorSat, indoorSun, run]);
@@ -189,10 +192,7 @@ test("checkRideWeather: flips start the coach once, with a notice in #coach", as
   assert.match(text, /Switch each one now, on the same day, without waiting for a confirmation/);
   assert.match(text, /=== Ride weather, next 7 days/);
 
-  const notice = JSON.parse(calls.find((c) => c.url.includes("webhooks"))!.body!);
-  assert.equal(notice.username, "Weather");
-  assert.match(notice.content, /^🌦️ \*\*Forecast changed: switching a planned ride\*\*/);
-  assert.match(notice.content, /\[Cloud session\]\(<https:\/\/claude\.ai\/code\/s>\)/);
+  assert.equal(calls.some((c) => c.url.includes("webhooks")), false, "no Worker notice");
   assert.equal(data.get("weather:21"), "indoor");
   assert.equal(data.get("weather:22"), "outdoor");
   assert.deepEqual(JSON.parse(data.get(`pending:weather-check-${NOW.getTime()}`)!), {
@@ -218,7 +218,9 @@ test("checkRideWeather: back in line clears the flag; a failed start is retried 
   assert.equal(await checkRideWeather(failed.env, NOW, failed.fetchImpl), 0);
   assert.equal(failed.data.has("weather:21"), false);
   const notice = JSON.parse(failed.calls.find((c) => c.url.includes("webhooks"))!.body!);
-  assert.match(notice.content, /⚠️ Couldn't start the coach \(rate_limit_error: slow down\)/);
+  assert.equal(notice.username, "Weather");
+  assert.match(notice.content, /^🌦️ \*\*Forecast changed for a planned ride\*\*\n- Sat 07 Nov/);
+  assert.match(notice.content, /⚠️ Couldn't start the coach to switch it \(rate_limit_error: slow down\)/);
 });
 
 test("checkRideWeather: done rides and runs are ignored; the morning check includes today", async () => {
@@ -271,4 +273,65 @@ test("outdoorDays, isOutdoorDay and isZ2", () => {
   const named = (name: string): IntervalsEvent => ({ id: 1, category: "WORKOUT", start_date_local: "", name });
   assert.equal(isZ2(named("Ride — Steady Endurance 2h (Z2) ⭐ priority")), true);
   assert.equal(isZ2(named("Ride — Sweet Spot 3×10 (75m) — quality")), false);
+});
+
+test("winterMonths: Nov–Feb by default, a list, or none", () => {
+  assert.deepEqual(winterMonths(makeEnv("k")), [11, 12, 1, 2]);
+  assert.deepEqual(winterMonths({ ...makeEnv("k"), WINTER_MONTHS: "12, 1,junk" }), [12, 1]);
+  assert.deepEqual(winterMonths({ ...makeEnv("k"), WINTER_MONTHS: "none" }), []);
+});
+
+test("rideWeatherSection in winter: rides stay indoors, really good days are marked", async () => {
+  const dates = ["2026-11-06", "2026-11-07"];
+  // Fri: fine by the normal rule (7 °C) but not really good; Sat: 10 °C and calm.
+  const f = forecast(dates, { "2026-11-06": range(0, 24, { feels: 7 }), "2026-11-07": range(0, 24, { feels: 10, wind: 10 }) });
+  const text = await rideWeatherSection(makeEnv("k"), NOW, makeFetch(() => Response.json(f)).fetchImpl);
+  assert.ok(
+    text.includes("\nWinter (Nov–Feb): every ride is planned indoors, whatever the forecast. Plan or propose an outdoor ride only when Wout asks."),
+    text,
+  );
+  assert.ok(text.includes("feels-like 8 °C or higher, wind under 20 km/h"));
+  assert.ok(text.includes("- Fri 06 Nov: ✅ outdoor 08:00–17:00 (9 h) · feels 7 to 7 °C · wind ≤ 15 km/h\n"));
+  assert.ok(text.endsWith("- Sat 07 Nov: ✅ outdoor 08:00–17:00 (9 h) · feels 10 to 10 °C · wind ≤ 10 km/h · ☀️ really good winter day"));
+
+  const summer = await rideWeatherSection({ ...makeEnv("k"), WINTER_MONTHS: "12" }, NOW, makeFetch(() => Response.json(f)).fetchImpl);
+  assert.doesNotMatch(summer, /Winter|really good/, "no winter line when no forecast day is in winter");
+});
+
+test("checkRideWeather in winter: no switch outdoors; a really good day posts one suggestion with ✅", async () => {
+  // Sunday is dry at 7 °C: fine by the normal rule, so in the rest of the year it would switch.
+  const fine = setup(forecast(DATES, { "2026-11-08": range(0, 24, { feels: 7 }) }), [indoorSun], {}, true, true);
+  assert.equal(await checkRideWeather(fine.env, NOW, fine.fetchImpl), 0);
+  assert.equal(fine.calls.some((c) => c.url.includes("anthropic") || c.url.includes("webhooks")), false);
+
+  const good = forecast(DATES, { "2026-11-08": range(0, 24, { feels: 11, wind: 12 }) });
+  const sweetSpot: IntervalsEvent = { ...indoorSun, id: 31, name: "Ride — Sweet Spot 3×10 (75m) — quality" };
+  const { env, data, fetchImpl, calls } = setup(good, [indoorSun, sweetSpot], {}, true, true);
+  assert.equal(await checkRideWeather(env, NOW, fetchImpl), 0);
+  assert.equal(calls.some((c) => c.url.includes("anthropic")), false, "a suggestion starts no coach run");
+  const posts = calls.filter((c) => c.url.includes("webhooks")).map((c) => JSON.parse(c.body!));
+  assert.equal(posts.length, 1, "only the Z2 ride");
+  assert.equal(posts[0].username, "Weather");
+  assert.equal(
+    posts[0].content,
+    [
+      "☀️ **Sun 08 Nov: a really good day to ride outside**",
+      "- Dry 08:00–17:00 · feels 11 to 11 °C · wind ≤ 12 km/h",
+      "- Ride — Aerobic Foundation 90m (Z2) · 1h30, planned indoors",
+      "✅ = make it an outdoor Z2 ride in that window. Ignore it and the ride stays indoors.",
+      "-# Weather suggestion · Intervals event 22",
+    ].join("\n"),
+  );
+  assert.equal(posts[0].components[0].components[0].custom_id, "proposal:confirm");
+  assert.equal(data.get("suggest:22"), "1");
+
+  const again = setup(good, [indoorSun], Object.fromEntries(data), true, true);
+  await checkRideWeather(again.env, NOW, again.fetchImpl);
+  assert.equal(again.calls.some((c) => c.url.includes("webhooks")), false, "suggested once");
+});
+
+test("checkRideWeather in winter: an outdoor ride still goes inside when the forecast turns bad", async () => {
+  const f = forecast(DATES, { "2026-11-07": range(8, 17, { wind: 40 }) });
+  const { env, fetchImpl } = setup(f, [outdoorSat], {}, true, true);
+  assert.equal(await checkRideWeather(env, NOW, fetchImpl), 1);
 });

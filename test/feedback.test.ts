@@ -112,7 +112,7 @@ test("/feedback: deferred reply, then saved and the placeholder edited", async (
   const { ctx, settle } = makeCtx();
   const { fetchImpl, calls } = intervalsFetch();
   const res = await handleRequest(request, env, ctx, fetchImpl);
-  assert.deepEqual(await res.json(), { type: 5 });
+  assert.deepEqual(await res.json(), { type: 5, data: { flags: 64 } });
   await settle();
   const edit = calls.find((c) => c.method === "PATCH");
   assert.ok(edit?.url.endsWith("/webhooks/app-1/tok-f/messages/@original"));

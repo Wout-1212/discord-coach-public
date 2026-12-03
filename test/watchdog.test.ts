@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DiscordMessage } from "../src/types.ts";
-import { type PendingRun, checkPendingRuns, warningLine } from "../src/watchdog.ts";
+import { ACK_MARKER } from "../src/discord.ts";
+import { type PendingRun, checkPendingRuns, sessionLine, tidyAck, warningLine } from "../src/watchdog.ts";
 import { makeEnv, makeFetch, makeKV } from "./helpers.ts";
 
 const FIRED = Date.parse("2026-11-03T14:00:00Z");
@@ -34,11 +35,38 @@ const coachReply: DiscordMessage = {
 };
 const nudge: DiscordMessage = { ...coachReply, author: { id: "wh", username: "Intervals" } };
 
-test("too early: nothing checked yet", async () => {
+test("too early and no answer yet: no warning, still watched", async () => {
   const { env, data, fetchImpl, calls } = setup([]);
   assert.equal(await checkPendingRuns(env, after(5), fetchImpl), 0);
-  assert.equal(calls.length, 0);
+  assert.ok(!calls.some((c) => c.method === "PATCH" || c.method === "POST"));
   assert.ok(data.has("pending:i1"));
+});
+
+test("answered before the deadline: the ack loses its status lines once the answer is a minute old", async () => {
+  const ack = `> move my ride\n${ACK_MARKER}\n${sessionLine("https://claude.ai/code/s")}`;
+  const { kv, data } = makeKV({ "pending:i1": JSON.stringify({ ...run, message: ack }) });
+  const env = { ...makeEnv("00"), STATE: kv };
+  const { fetchImpl, calls } = makeFetch((call) =>
+    call.url.includes("/channels/chan-1/messages") ? Response.json([coachReply]) : Response.json({}),
+  );
+  // The answer came at 2 min: at 2.5 min it may still be posting parts.
+  assert.equal(await checkPendingRuns(env, after(2.5), fetchImpl), 0);
+  assert.ok(!calls.some((c) => c.method === "PATCH"));
+  assert.ok(data.has("pending:i1"));
+
+  assert.equal(await checkPendingRuns(env, after(5), fetchImpl), 0);
+  const edit = calls.find((c) => c.method === "PATCH")!;
+  assert.ok(edit.url.endsWith("/webhooks/app-1/ack-token/messages/@original"));
+  assert.equal(JSON.parse(edit.body!).content, "> move my ride");
+  assert.ok(!data.has("pending:i1"));
+});
+
+test("tidyAck: keeps the question and the Confirmed line, drops the status lines", () => {
+  assert.equal(tidyAck(`> a\n> b\n${ACK_MARKER}\n${sessionLine("u")}`), "> a\n> b");
+  assert.equal(
+    tidyAck(`✅ **Confirmed.** Applying it now…\n\nMove the ride?\n${sessionLine("u")}`),
+    "✅ **Confirmed.**\n\nMove the ride?",
+  );
 });
 
 test("answered: no warning, entry removed", async () => {

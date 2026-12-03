@@ -1,5 +1,13 @@
-import { editOriginal, postFollowup, postWebhook } from "./discord.ts";
-import { type AnalysisKind, analysisLine, startAnalysis } from "./analysis.ts";
+import { editOriginal, editWebhookMessage, postFollowup, postWebhook } from "./discord.ts";
+import {
+  type AnalysisKind,
+  WAIT_LINE,
+  analysisLine,
+  hasFullAnalysis,
+  isRecent,
+  queueFeelAnalysis,
+  startAnalysis,
+} from "./analysis.ts";
 import { FEEL_LABELS, type FeedbackInput, activityLabel, recordFeedback } from "./feedback.ts";
 import { type IntervalsActivity, listActivityMessages, listRecentActivities } from "./intervals.ts";
 import { descriptionNotes, messageNotes } from "./notes.ts";
@@ -7,13 +15,17 @@ import { formatDuration, sportEmoji } from "./plan.ts";
 import { type Env, type Interaction, buttonRow } from "./types.ts";
 
 /**
- * New-activity nudges. The cron looks for activities from today and yesterday without
- * feedback and posts one message per activity in #coach (as "Intervals"), with feel buttons
+ * New-activity nudges. The cron (every 5 min) looks for activities from today and yesterday
+ * without a note and posts one message per activity in #coach (as "Intervals"), with feel buttons
  * and a note button. A feel tap saves it on the activity, like `/feedback feel:…`. The note
  * button opens a pop-up for RPE and notes, saved the same way. Runs also get a 🦵 pain button:
  * nothing asks about pain, it's there for when Wout wants to report it. Each activity is nudged
- * once (remembered in KV). Sending the note pop-up starts the coach's analysis of the activity,
- * and a pain report after that analysis a follow-up (analysis.ts).
+ * once (remembered in KV). Sending the note pop-up starts the coach's analysis of the activity
+ * (a feel tap too, after a short wait), and a pain report after that analysis a follow-up (analysis.ts).
+ *
+ * Feel and RPE alone don't count as feedback: Garmin fills them in from the watch's "how did it
+ * feel" question at sync, so they're shown on the nudge instead. `/feedback` updates the nudge
+ * post too (its id is kept in KV), so the result shows in one place.
  */
 
 const FEEL_PREFIX = "feel:";
@@ -32,6 +44,7 @@ const PAIN_FIELDS = {
 const ASK_LINE = "How did it feel? Tap one, and add your RPE and a note with 📝.";
 const NOTE_HINT = "Add your RPE and a note with 📝: the coach analyses it once you send it.";
 const NUDGED_TTL_S = 4 * 86_400;
+const NUDGE_POST_PREFIX = "nudge-post:";
 // No pings at night: activities that sync then are nudged in the morning.
 const QUIET_FROM_HOUR = 22;
 const QUIET_UNTIL_HOUR = 7;
@@ -42,9 +55,18 @@ const brusselsHour = new Intl.DateTimeFormat("en-GB", {
   hourCycle: "h23",
 });
 
-/** Feel, RPE, or (older activities) a Feedback:/Pain: line in the description. Messages: `hasNoteMessage`. */
+/** A Feedback:/Pain: line in the description (older activities). Messages: `hasNoteMessage`. Feel and RPE don't count. */
 export function hasFeedback(a: IntervalsActivity): boolean {
-  return !!a.feel || !!a.icu_rpe || descriptionNotes(a.description).length > 0;
+  return descriptionNotes(a.description).length > 0;
+}
+
+/** "⌚ From your watch: feel Poor · RPE 2", or undefined when Garmin sent neither. */
+export function watchLine(a: IntervalsActivity): string | undefined {
+  const parts = [
+    a.feel && FEEL_LABELS[a.feel - 1] ? `feel ${FEEL_LABELS[a.feel - 1]}` : "",
+    a.icu_rpe ? `RPE ${a.icu_rpe}` : "",
+  ].filter(Boolean);
+  return parts.length ? `⌚ From your watch: ${parts.join(" · ")}` : undefined;
 }
 
 async function hasNoteMessage(env: Env, a: IntervalsActivity, fetchImpl: typeof fetch): Promise<boolean> {
@@ -59,6 +81,8 @@ export function nudgeMessage(a: IntervalsActivity) {
   ].filter(Boolean);
   const lines = [`${sportEmoji(a.type)} New activity: **${activityLabel(a)}**`];
   if (stats.length) lines.push(stats.join(" · "));
+  const watch = watchLine(a);
+  if (watch) lines.push(watch);
   lines.push(ASK_LINE);
   return {
     content: lines.join("\n"),
@@ -87,11 +111,41 @@ export async function nudgeNewActivities(
     const key = `nudged:${a.id}`;
     if (await env.STATE.get(key)) continue;
     if (await hasNoteMessage(env, a, fetchImpl)) continue;
-    await postWebhook(env, { username: "Intervals", ...nudgeMessage(a) }, fetchImpl);
+    const message = nudgeMessage(a);
+    const posted = await postWebhook(env, { username: "Intervals", ...message }, fetchImpl);
     await env.STATE.put(key, "1", { expirationTtl: NUDGED_TTL_S });
+    if (posted.id) {
+      await env.STATE.put(`${NUDGE_POST_PREFIX}${a.id}`, JSON.stringify({ id: posted.id, content: message.content }), {
+        expirationTtl: NUDGED_TTL_S,
+      });
+    }
     sent++;
   }
   return sent;
+}
+
+/** `/feedback` saved this activity's feedback: no nudge for it any more. */
+export async function markNudged(env: Env, activityId: string): Promise<void> {
+  await env.STATE?.put(`nudged:${activityId}`, "1", { expirationTtl: NUDGED_TTL_S });
+}
+
+/**
+ * Show `/feedback`'s result on the activity's nudge post (if there is one) and take its feel and
+ * note buttons away; a run keeps its pain button. False when there's no nudge post to update.
+ */
+export async function showOnNudge(
+  env: Env,
+  activity: IntervalsActivity,
+  lines: string[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const raw = await env.STATE?.get(`${NUDGE_POST_PREFIX}${activity.id}`);
+  if (!raw) return false;
+  const post = JSON.parse(raw) as { id: string; content: string };
+  const content = [...post.content.split("\n").filter((line) => line !== ASK_LINE), ...lines].join("\n");
+  const painRow = nudgeMessage(activity).components.slice(2);
+  await editWebhookMessage(env, post.id, content, painRow, fetchImpl);
+  return true;
 }
 
 export function isFeelButton(customId: string | undefined): boolean {
@@ -190,7 +244,7 @@ function hasRow(rows: unknown[], prefix: string): boolean {
 }
 
 function messageLines(interaction: Interaction): string[] {
-  return (interaction.message?.content ?? "").split("\n").filter((line) => line !== ASK_LINE);
+  return (interaction.message?.content ?? "").split("\n").filter((line) => line !== ASK_LINE && line !== WAIT_LINE);
 }
 
 /**
@@ -229,7 +283,11 @@ export function savePainFromModal(env: Env, interaction: Interaction, fetchImpl:
   return saveFromModal(env, interaction, PAIN_PREFIX, { pain: readPain(interaction) }, "pain follow-up", fetchImpl);
 }
 
-/** A feel button was tapped (after a deferred update): save it and replace the feel buttons with the result. */
+/**
+ * A feel button was tapped (after a deferred update): save it and replace the feel buttons with
+ * the result. For a recent activity without an analysis yet, the analysis is queued: it starts
+ * in a few minutes, or right away when a 📝 note follows (analysis.ts).
+ */
 export async function saveFeelFromButton(
   env: Env,
   interaction: Interaction,
@@ -238,14 +296,26 @@ export async function saveFeelFromButton(
   const [activityId = "", value = ""] = (interaction.data?.custom_id ?? "").slice(FEEL_PREFIX.length).split(":");
   const feel = Number(value);
   if (!(feel >= 1 && feel <= 5)) return;
-  const { message, activity } = await recordFeedback(env, { activityId, feel }, new Date(), fetchImpl);
+  const now = new Date();
+  const { message, activity } = await recordFeedback(env, { activityId, feel }, now, fetchImpl);
   if (!activity) {
     // Failed: leave the buttons for a retry and show why.
     await postFollowup(env, interaction.token, message, fetchImpl);
     return;
   }
   const rows = rowsWithout(interaction, FEEL_PREFIX);
-  const saved = `📝 Feel saved: **${FEEL_LABELS[feel - 1]}** (${feel}/5).${hasRow(rows, NOTE_PREFIX) ? ` ${NOTE_HINT}` : ""}`;
-  const lines = [...messageLines(interaction), saved];
-  await editOriginal(env, interaction.token, lines.join("\n"), fetchImpl, rows);
+  const queue = !!env.STATE && !!env.DISCORD_WEBHOOK_URL && isRecent(activity, now) && !(await hasFullAnalysis(env, activity.id));
+  const hint = !queue && hasRow(rows, NOTE_PREFIX) ? ` ${NOTE_HINT}` : "";
+  const lines = [...messageLines(interaction), `📝 Feel saved: **${FEEL_LABELS[feel - 1]}** (${feel}/5).${hint}`];
+  await editOriginal(env, interaction.token, [...lines, ...(queue ? [WAIT_LINE] : [])].join("\n"), fetchImpl, rows);
+  if (!queue) return;
+  await queueFeelAnalysis(env, {
+    activity: { id: activity.id, name: activity.name, type: activity.type, start_date_local: activity.start_date_local },
+    feel,
+    at: now.getTime(),
+    messageId: interaction.message?.id,
+    content: lines.join("\n"),
+    // Once it's started, a note would no longer be in it: only the pain button stays.
+    components: rows.filter((row) => !hasRow([row], NOTE_PREFIX)),
+  });
 }
